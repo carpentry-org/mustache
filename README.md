@@ -192,8 +192,9 @@ effect at the tag, and the lambda is called again for every occurrence. What
 it renders to is escaped for `{{ lambda }}` and left alone for
 `{{{ lambda }}}`.
 
-A lambda must not modify the context being rendered (for example a global
-map passed to `Mustache.template`): the render keeps references into it.
+A lambda that changes the context, for example a global map passed to
+`Mustache.template`, does not affect the render in progress: a context that
+holds a lambda is copied once before rendering.
 
 ### Partials
 

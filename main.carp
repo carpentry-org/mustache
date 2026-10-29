@@ -48,7 +48,8 @@ input as long as the delimiters themselves are ASCII.")
   (NParent [String String (Array (Box Node))])
   (NBlock [String String (Array (Box Node))]))
 
-; Points into the render's context, which outlives the render unchanged.
+; Points into the render's context. No user code can change that context
+; during the render; see `lambda-free?`.
 (hidden Frame)
 (deftype Frame [value (Ptr Mustache)])
 
@@ -172,17 +173,47 @@ input as long as the delimiters themselves are ASCII.")
       (Mustache.Mp _) false
       (Mustache.Lambda _) false))
 
-  ; Borrows through core Map's bucket layout, which has no by-reference lookup.
-  (private bucket-of)
-  (hidden bucket-of)
-  (defn bucket-of [m k]
-    (Array.unsafe-nth (Map.buckets m)
-                      (Int.positive-mod (hash k) @(Map.n-buckets m))))
+  ; Lambdas are the only user code that runs during a render, and a lambda can
+  ; change any global, including the context. Frames point into the context,
+  ; so a context that holds a lambda is rendered from a private copy.
+  ;
+  ; A call to lambda-free? from a closure inside lambda-free? resolves to the
+  ; closure itself, so the closures live in forward declared helpers.
+  (private lambda-free?)
+  (hidden lambda-free?)
+  (private lambda-free-items?)
+  (hidden lambda-free-items?)
+  (private lambda-free-entries?)
+  (hidden lambda-free-entries?)
+  (register lambda-free-items? (Fn [(Ref (Array (Box Mustache)))] Bool))
+  (register lambda-free-entries? (Fn [(Ref (Map String (Box Mustache)))] Bool))
+  (defn lambda-free? [m]
+    (match-ref m
+      (Mustache.Str _) true
+      (Mustache.Lst xs) (lambda-free-items? xs)
+      (Mustache.Mp kvs) (lambda-free-entries? kvs)
+      (Mustache.Lambda _) false))
+
+  (defn lambda-free-items? [xs]
+    (Array.all? &(fn [x] (lambda-free? (Box.peek x))) xs))
+
+  (sig lambda-free-entries? (Fn [(Ref (Map String (Box Mustache)) q)] Bool))
+  (defn lambda-free-entries? [kvs]
+    (Map.all? &(fn [_ v] (lambda-free? (Box.peek v))) kvs))
 
   (private value-of)
   (hidden value-of)
   (sig value-of (Fn [(Ref Frame q)] (Ref Mustache q)))
   (defn value-of [f] (Pointer.to-ref @(Frame.value f)))
+
+  (private member)
+  (hidden member)
+  (defn member [m k]
+    (Map.value-ref! m
+                    k
+                    &(fn [bv]
+                      (Maybe.Just (Frame.init (Pointer.address (Box.peek bv)))))
+                    (Maybe.Nothing)))
 
   ; Follow `segs` from index `i` through nested Mp values to the value they name.
   (private descend)
@@ -193,23 +224,10 @@ input as long as the delimiters themselves are ASCII.")
       (Maybe.Just (Frame.init (Pointer.address cur)))
       (match-ref cur
         (Mustache.Mp inner)
-          (let [seg (Array.unsafe-nth segs i)
-                b (bucket-of inner seg)
-                j (Bucket.find b seg)]
-            (if (< j 0)
-              (Maybe.Nothing)
-              (descend
-                (Box.peek (Pair.b (Array.unsafe-nth (Bucket.entries b) j)))
-                segs
-                (Int.inc i))))
+          (match (member inner (Array.unsafe-nth segs i))
+            (Maybe.Just f) (descend (value-of &f) segs (Int.inc i))
+            (Maybe.Nothing) (Maybe.Nothing))
         _ (Maybe.Nothing))))
-
-  ; `k` must be a key of `m`.
-  (private entry)
-  (hidden entry)
-  (defn entry [m k]
-    (let [b (bucket-of m k)]
-      (Pair.b (Array.unsafe-nth (Bucket.entries b) (Bucket.find b k)))))
 
   (private frame)
   (hidden frame)
@@ -230,7 +248,10 @@ input as long as the delimiters themselves are ASCII.")
       (Mustache.Mp m)
         (if (String.= head ".")
           (descend v segs 1)
-          (descend (Box.peek (entry m head)) segs 1))
+          (Map.value-ref! m
+                          head
+                          &(fn [bv] (descend (Box.peek bv) segs 1))
+                          (Maybe.Nothing)))
       _ (descend v segs 1)))
 
   ; A dotted name contains a `.` but is not the bare implicit-iterator `.`.
@@ -245,10 +266,12 @@ input as long as the delimiters themselves are ASCII.")
     (let-do [i (Int.dec (Array.length frames))]
       (while-do (and (>= i 0) (not (binds? (frame frames i) head)))
         (set! i (Int.dec i)))
-      (cond
-        (>= i 0) (descend-frame (frame frames i) head segs)
-        (Map.contains? user-ctx head) (descend (entry user-ctx head) segs 1)
-        (Maybe.Nothing))))
+      (if (>= i 0)
+        (descend-frame (frame frames i) head segs)
+        (Map.value-ref! user-ctx
+                        head
+                        &(fn [v] (descend v segs 1))
+                        (Maybe.Nothing)))))
 
   ; Resolve a possibly-dotted name to the address of its value, or Nothing if it
   ; can't be resolved. The head segment searches the frame/context stack; every
@@ -1116,6 +1139,16 @@ input as long as the delimiters themselves are ASCII.")
                                                       depth))))
           (StringBuf.to-string &sb))))
 
+  ; `values` and every frame must outlive the render, and no lambda may be able
+  ; to change them; see `lambda-free?`.
+  (private render-template)
+  (hidden render-template)
+  (defn render-template [s values partials frames]
+    (let-do [nodes (parse s)
+             overrides (the (Array (Array (Box Node))) [])
+             budget (the (Array Int) [max-work])]
+      (render-nodes &nodes values partials &frames &overrides &budget 0)))
+
   (doc template-with-partials "templates a
 [Mustache](https://mustache.github.io/)-formatted string `s` using the map
 `values`, resolving `{{> name}}` partials and `{{<name}}` parents from
@@ -1139,11 +1172,9 @@ ones, so a partial that names itself still terminates at the depth limit.
 
 See `template` for everything else about rendering.")
   (defn template-with-partials [s values partials]
-    (let-do [nodes (parse s)
-             frames (the (Array Frame) [])
-             overrides (the (Array (Array (Box Node))) [])
-             budget (the (Array Int) [max-work])]
-      (render-nodes &nodes values partials &frames &overrides &budget 0)))
+    (if (Map.all? &(fn [_ v] (lambda-free? v)) values)
+      (render-template s values partials [])
+      (let [own @values] (render-template s &own partials []))))
 
   (doc template "templates a [Mustache](https://mustache.github.io/)-formatted
 string `s` using the map `values`.
@@ -1166,8 +1197,7 @@ The map must be from `String` to `Mustache`. Values can be:
   parsed with the delimiters active at the section tag, an interpolated one's
   with the default delimiters. An interpolated lambda is called once per
   occurrence, and what it renders to is escaped unless the tag is `{{{…}}}`.
-  A lambda must not modify the context being rendered (for example a global
-  map passed to `template`): the render keeps references into it.
+  A lambda that changes the context does not affect the render in progress.
 
 Example:
 
@@ -1237,12 +1267,17 @@ See `template-root` for what a non-map root means, `template-with-partials`
 for how `partials` is resolved, and `template` for everything else about
 rendering.")
   (defn template-root-with-partials [s root partials]
-    (let-do [nodes (parse s)
-             no-values (the (Map String Mustache) {})
-             frames [(Frame.init (Pointer.address root))]
-             overrides (the (Array (Array (Box Node))) [])
-             budget (the (Array Int) [max-work])]
-      (render-nodes &nodes &no-values partials &frames &overrides &budget 0)))
+    (let [no-values (the (Map String Mustache) {})]
+      (if (lambda-free? root)
+        (render-template s
+                         &no-values
+                         partials
+                         [(Frame.init (Pointer.address root))])
+        (let [own @root]
+          (render-template s
+                           &no-values
+                           partials
+                           [(Frame.init (Pointer.address &own))])))))
 
   (doc template-root "templates a
 [Mustache](https://mustache.github.io/)-formatted string `s` against `root`,
