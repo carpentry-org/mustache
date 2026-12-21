@@ -48,7 +48,8 @@ input as long as the delimiters themselves are ASCII.")
   (NParent [String String (Array (Box Node))])
   (NBlock [String String (Array (Box Node))]))
 
-; Points into the render's private copy of the context; see `render-template`.
+; Points into the render's context. No user code can change that context
+; during the render; see `lambda-free?`.
 (hidden MustacheFrame)
 (deftype MustacheFrame [value (Ptr Mustache)])
 
@@ -171,6 +172,34 @@ input as long as the delimiters themselves are ASCII.")
       (Mustache.Lst xs) (Array.empty? xs)
       (Mustache.Mp _) false
       (Mustache.Lambda _) false))
+
+  ; Lambdas are the only user code that runs during a render, and a lambda can
+  ; change any global, including the context. Frames point into the context,
+  ; so a context that holds a lambda is rendered from a private copy.
+  ;
+  ; A call to lambda-free? from a closure inside lambda-free? resolves to the
+  ; closure itself, so the closures live in forward declared helpers.
+  (private lambda-free?)
+  (hidden lambda-free?)
+  (private lambda-free-items?)
+  (hidden lambda-free-items?)
+  (private lambda-free-entries?)
+  (hidden lambda-free-entries?)
+  (register lambda-free-items? (Fn [(Ref (Array (Box Mustache)))] Bool))
+  (register lambda-free-entries? (Fn [(Ref (Map String (Box Mustache)))] Bool))
+  (defn lambda-free? [m]
+    (match-ref m
+      (Mustache.Str _) true
+      (Mustache.Lst xs) (lambda-free-items? xs)
+      (Mustache.Mp kvs) (lambda-free-entries? kvs)
+      (Mustache.Lambda _) false))
+
+  (defn lambda-free-items? [xs]
+    (Array.all? &(fn [x] (lambda-free? (Box.peek x))) xs))
+
+  (sig lambda-free-entries? (Fn [(Ref (Map String (Box Mustache)) q)] Bool))
+  (defn lambda-free-entries? [kvs]
+    (Map.all? &(fn [_ v] (lambda-free? (Box.peek v))) kvs))
 
   (private value-of)
   (hidden value-of)
@@ -1112,8 +1141,8 @@ input as long as the delimiters themselves are ASCII.")
                                                       depth))))
           (StringBuf.to-string &sb))))
 
-  ; Frames point into the context, and a lambda can change any global. So
-  ; `values` and `frames` must belong to a copy that only this render can reach.
+  ; `values` and every frame must outlive the render, and no lambda may be able
+  ; to change them; see `lambda-free?`.
   (private render-template)
   (hidden render-template)
   (defn render-template [s values partials frames]
@@ -1145,7 +1174,9 @@ ones, so a partial that names itself still terminates at the depth limit.
 
 See `template` for everything else about rendering.")
   (defn template-with-partials [s values partials]
-    (let [own @values] (render-template s &own partials [])))
+    (if (Map.all? &(fn [_ v] (lambda-free? v)) values)
+      (render-template s values partials [])
+      (let [own @values] (render-template s &own partials []))))
 
   (doc template "templates a [Mustache](https://mustache.github.io/)-formatted
 string `s` using the map `values`.
@@ -1238,12 +1269,17 @@ See `template-root` for what a non-map root means, `template-with-partials`
 for how `partials` is resolved, and `template` for everything else about
 rendering.")
   (defn template-root-with-partials [s root partials]
-    (let [no-values (the (Map String Mustache) {})
-          own @root]
-      (render-template s
-                       &no-values
-                       partials
-                       [(MustacheFrame.init (Pointer.address &own))])))
+    (let [no-values (the (Map String Mustache) {})]
+      (if (lambda-free? root)
+        (render-template s
+                         &no-values
+                         partials
+                         [(MustacheFrame.init (Pointer.address root))])
+        (let [own @root]
+          (render-template s
+                           &no-values
+                           partials
+                           [(MustacheFrame.init (Pointer.address &own))])))))
 
   (doc template-root "templates a
 [Mustache](https://mustache.github.io/)-formatted string `s` against `root`,

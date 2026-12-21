@@ -193,8 +193,8 @@ it renders to is escaped for `{{ lambda }}` and left alone for
 `{{{ lambda }}}`.
 
 A lambda that changes the context, for example a global map passed to
-`Mustache.template`, does not affect the render in progress: every render works
-on its own copy of the context.
+`Mustache.template`, does not affect the render in progress: a context that
+holds a lambda is copied once before rendering.
 
 ### Partials
 
