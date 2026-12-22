@@ -39,6 +39,21 @@
     (for [i 0 n] (StringBuf.append-str &sb "{{/a}}"))
     (StringBuf.to-string &sb)))
 
+(def *ctx* (the (Map String Mustache) {}))
+(def *root* (Mustache.Str @""))
+
+(sig replace-ctx (Fn [String] String))
+(defn replace-ctx [body] (do (set! *ctx* {@"z" (Mustache.Str @"zz")}) body))
+
+(sig swap-items (Fn [String] String))
+(defn swap-items [body]
+  (do
+    (Map.put! &*ctx* "items" &(Mustache.Lst [(Box.init (Mustache.Str @"9"))]))
+    body))
+
+(sig replace-root (Fn [String] String))
+(defn replace-root [body] (do (set! *root* (Mustache.Str @"gone")) body))
+
 (deftest test
   (assert-equal test
     "this is a strawberry"
@@ -341,6 +356,34 @@ Hello, (|&lambda|)!" &{@"planet" (Mustache.Str @"world")
       &{@"foo" (Mustache.Str @"bar")
         @"echo" (Mustache.Lambda (fn [b] b))})
     "a section lambda does not rebind the implicit iterator")
+  (assert-equal test
+    "t1-A t2-A "
+    &(template
+      "{{#posts}}{{#tags}}{{.}}-{{#author}}{{name}}{{/author}} {{/tags}}{{/posts}}"
+      &{@"posts" (Mustache.Lst
+          [(Box.init
+             (Mustache.Mp
+               {@"author" (Box.init
+                  (Mustache.Mp {@"name" (Box.init (Mustache.Str @"A"))}))
+                @"tags" (Box.init
+                  (Mustache.Lst
+                    [(Box.init (Mustache.Str @"t1"))
+                     (Box.init (Mustache.Str @"t2"))]))}))])})
+    "a section found in an outer frame renders against that frame's value")
+  (assert-equal test
+    "[12][3]"
+    &(template "{{#rows}}[{{#.}}{{.}}{{/.}}]{{/rows}}"
+               &{@"rows" (Mustache.Lst
+                   [(Box.init
+                      (Mustache.Lst
+                        [(Box.init (Mustache.Str @"1"))
+                         (Box.init (Mustache.Str @"2"))]))
+                    (Box.init (Mustache.Lst [(Box.init (Mustache.Str @"3"))]))])})
+    "an implicit-iterator section iterates a list nested in a list")
+  (assert-equal test
+    "dot"
+    &(template "{{.}}" &{@"." (Mustache.Str @"dot")})
+    "template resolves a top-level {{.}} against a . key of the context")
   ; standalone tag whitespace handling
   (assert-equal test "Begin
 End
@@ -877,8 +920,59 @@ End
              [(Box.init (Mustache.Str @"1")) (Box.init (Mustache.Str @"2"))]))}))
     "a map root is truthy at the root-level implicit iterator")
   (assert-equal test
+    "[][]"
+    &(template-root "[{{.}}]{{#m}}[{{.}}]{{/m}}"
+                    &(Mustache.Mp
+                      {@"." (Box.init (Mustache.Str @"dot"))
+                       @"m" (Box.init
+                         (Mustache.Mp {@"." (Box.init (Mustache.Str @"dot"))}))}))
+    "a map's own . key is shadowed by the map itself at {{.}}")
+  (assert-equal test
     "<ul><li>Ada</li></ul>"
     &(template-root-with-partials "<ul>{{> item}}</ul>"
                                   &(Mustache.Str @"Ada")
                                   &{@"item" @"<li>{{.}}</li>"})
-    "a partial sees the root context of template-root-with-partials"))
+    "a partial sees the root context of template-root-with-partials")
+  (do
+    (set! *ctx*
+          {@"a" (Mustache.Mp {@"n" (Box.init (Mustache.Str @"inner-n"))})
+           @"f" (Mustache.Lambda replace-ctx)})
+    (assert-equal test
+      "Linner-n"
+      &(template "{{#a}}{{#f}}L{{/f}}{{n}}{{/a}}" &*ctx*)
+      "a lambda that replaces the context leaves an open section intact"))
+  (do
+    (set! *ctx*
+          {@"items" (Mustache.Lst
+             [(Box.init (Mustache.Str @"1")) (Box.init (Mustache.Str @"2"))])
+           @"f" (Mustache.Lambda swap-items)})
+    (assert-equal test
+      "[1L1][2L2]"
+      &(template "{{#items}}[{{.}}{{#f}}L{{/f}}{{.}}]{{/items}}" &*ctx*)
+      "a lambda that replaces the list being iterated leaves the loop intact"))
+  (do
+    (set! *ctx*
+          (let [tag @"captured-"]
+            {@"f" (Mustache.Lambda
+               (fn [body] (do (set! *ctx* {}) (String.append &tag &body))))}))
+    (assert-equal test
+      "captured-L"
+      &(template "{{#f}}L{{/f}}" &*ctx*)
+      "a capturing lambda that replaces the context keeps its captures"))
+  (do
+    (set! *ctx*
+          {@"x" (Mustache.Str @"old-x")
+           @"f" (Mustache.Lambda replace-ctx)})
+    (assert-equal test
+      "Lold-x"
+      &(template "{{#f}}L{{/f}}{{x}}" &*ctx*)
+      "a render sees the context as it was when it started"))
+  (do
+    (set! *root*
+          (Mustache.Mp
+            {@"n" (Box.init (Mustache.Str @"inner-n"))
+             @"f" (Box.init (Mustache.Lambda replace-root))}))
+    (assert-equal test
+      "Linner-n"
+      &(template-root "{{#f}}L{{/f}}{{n}}" &*root*)
+      "a lambda that replaces the root leaves the root frame intact")))
